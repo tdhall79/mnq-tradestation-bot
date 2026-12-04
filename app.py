@@ -528,7 +528,7 @@ def normalize_signal(value: Any) -> str | None:
         return None
 
     signal = str(value).upper().strip()
-    signal = " ".join(signal.replace("-", " ").split())
+    signal = " ".join(signal.replace("-", " ").replace("_", " ").split())
 
     if signal in {"LONG", "OPEN LONG", "BUY"}:
         return "LONG"
