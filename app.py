@@ -51,13 +51,9 @@ SIM_ACCOUNT = os.getenv("TS_SIM_ACCOUNT", "").strip()
 
 STRATEGY_ACCOUNT_MAP = {
     # Account 1
-    "ALGOPRO V1.7": ACCOUNT_1,
-    "MGC 5M ALPHA": ACCOUNT_1,
+    "ABSORPTION MNQ 30S": ACCOUNT_1,
     "MNQ 30S ALGOPRO": ACCOUNT_1,
-    "MGC 3M GAMMA": ACCOUNT_1,
-    "MGC 3M PIVOT": ACCOUNT_1,
-    "MGC 3M RB ADX": ACCOUNT_1,
-    "MGC 15S RB ADX": ACCOUNT_1,
+    
     
     # Account 2
     "MNQ 15M ATR": ACCOUNT_2,
