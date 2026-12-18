@@ -533,16 +533,17 @@ def normalize_signal(value: Any) -> str | None:
     signal = str(value).upper().strip()
     signal = " ".join(signal.replace("-", " ").replace("_", " ").split())
 
-    if signal in {"LONG", "OPEN LONG", "BUY"}:
+    if signal in {"LONG", "OPEN LONG", "BUY", "ABS LONG"}:
         return "LONG"
 
-    if signal in {"SHORT", "OPEN SHORT", "SELL"}:
+    if signal in {"SHORT", "OPEN SHORT", "SELL", "ABS SHORT"}:
         return "SHORT"
 
     # Existing EMA alerts continue using the generic EXIT signal.
     if signal in {
         "EXIT",
         "EXIT LONG",
+        "EXIT L",
         "LONG EXIT",
         "CLOSE",
         "CLOSE LONG"
@@ -552,6 +553,7 @@ def normalize_signal(value: Any) -> str | None:
     # AlgoPro may label this command Short Exit.
     if signal in {
         "EXIT SHORT",
+        "EXIT S",
         "SHORT EXIT",
         "CLOSE SHORT"
     }:
