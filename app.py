@@ -52,8 +52,10 @@ SIM_ACCOUNT = os.getenv("TS_SIM_ACCOUNT", "").strip()
 STRATEGY_ACCOUNT_MAP = {
     # Account 1
     "ABSORPTION MNQ 30S": ACCOUNT_1,
-    "MNQ 30S ALGOPRO": ACCOUNT_1,
+    "RCI MES GREEN 30S": ACCOUNT_1,
     "RCI MNQ GREEN 30S": ACCOUNT_1,
+    
+    
     
     
     # Account 2
@@ -66,7 +68,7 @@ STRATEGY_ACCOUNT_MAP = {
 
     # Account 3    
     
-    "MNQ 30S RB ADX": ACCOUNT_3,
+    "RCI 5M MNQ GREEN": ACCOUNT_3,
     "RCI MNQ BLUE 30S": ACCOUNT_3,
 }
 
