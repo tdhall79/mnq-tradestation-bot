@@ -5,6 +5,9 @@ from pathlib import Path
 from queue import Queue
 from typing import Any
 import hashlib
+import fcntl
+from contextlib import contextmanager
+import uuid
 import json
 import math
 import os
@@ -23,7 +26,7 @@ app = Flask(__name__)
 # CONFIGURATION
 # =========================================================
 
-VERSION = "6.9-mode-isolated-generic-sim"
+VERSION = "7.0-stop-safe"
 
 TZ_NAME = os.getenv("BOT_TIMEZONE", "America/Chicago")
 TZ = pytz.timezone(TZ_NAME)
@@ -86,7 +89,18 @@ BROKER_STOP_ENABLED = (
 AUTO_RECONCILE_ENABLED = (
     os.getenv("AUTO_RECONCILE_ENABLED", "true").lower().strip() == "true"
 )
-AUTO_RECONCILE_ON_START = False
+AUTO_RECONCILE_ON_START = True  # Audit working orders on the first monitor pass.
+# Optional: account slots dedicated exclusively to this bot. SIM uses slot 1.
+# Never configure slots also used for discretionary/manual trading.
+AUTOMATION_ONLY_SLOTS = {
+    x.strip() for x in os.getenv("AUTOMATION_ONLY_ACCOUNTS", "").split(",")
+    if x.strip()
+}
+AUTO_FLATTEN_UNEXPECTED = (
+    os.getenv("AUTO_FLATTEN_UNEXPECTED", "false").strip().lower() == "true"
+)
+STOP_CANCEL_CONFIRM_SECONDS = max(1.0, float(os.getenv("STOP_CANCEL_CONFIRM_SECONDS", "8")))
+
 
 DEFAULT_BROKER_STOP_DOLLARS = float(
     os.getenv("BROKER_STOP_MAX_LOSS_DOLLARS", "350")
@@ -136,8 +150,33 @@ _token_expires_at: datetime | None = None
 token_lock = threading.RLock()
 
 state_lock = threading.RLock()
-symbol_locks: dict[str, threading.RLock] = {}
-symbol_locks_guard = threading.Lock()
+# One state transaction at a time across all symbols and accounts. The
+# separate lock file also fences overlapping Render/Gunicorn workers on
+# the same persistent disk. Never lock the JSON inode (it is atomically replaced).
+transaction_lock = threading.RLock()
+transaction_context = threading.local()
+
+@contextmanager
+def trade_transaction():
+    with transaction_lock:
+        depth = getattr(transaction_context, "depth", 0)
+        if depth:
+            transaction_context.depth = depth + 1
+            try:
+                yield
+            finally:
+                transaction_context.depth = depth
+            return
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with open(str(STATE_FILE) + ".lock", "a") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            transaction_context.depth = 1
+            try:
+                yield
+            finally:
+                transaction_context.depth = 0
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
 
 event_queue: Queue[dict[str, Any]] = Queue()
 queued_event_ids: set[str] = set()
@@ -196,7 +235,9 @@ def empty_state() -> dict[str, Any]:
         "processed_events": {},
         "last_results": {},
         "symbol_session_dates": {},
-        "symbol_runtime": {}
+        "symbol_runtime": {},
+        "order_ledger": {},
+        "pending_orders": {}
     }
 
 
@@ -212,16 +253,20 @@ def load_state() -> dict[str, Any]:
             default = empty_state()
             for key, value in default.items():
                 state.setdefault(key, value)
+                if isinstance(value, dict) and not isinstance(state[key], dict):
+                    raise ValueError(f"Invalid state section {key}")
 
             state["version"] = VERSION
             return state
 
         except Exception as exc:
             log(f"STATE READ ERROR: {exc}")
-            return empty_state()
+            raise RuntimeError("State unreadable; trading blocked, do not reset state") from exc
 
 
 def save_state(state: dict[str, Any]) -> None:
+    if not getattr(transaction_context, "depth", 0):
+        raise RuntimeError("Unsafe state write outside trade transaction")
     with state_lock:
         STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
 
@@ -232,6 +277,8 @@ def save_state(state: dict[str, Any]) -> None:
             delete=False
         ) as temporary:
             json.dump(state, temporary, indent=2, sort_keys=True)
+            temporary.flush()
+            os.fsync(temporary.fileno())
             temporary_path = Path(temporary.name)
 
         temporary_path.replace(STATE_FILE)
@@ -257,13 +304,6 @@ def account_for_strategy(strategy: str) -> str:
 
 def strategy_key(symbol: str, strategy: str) -> str:
     return f"{current_account()}:{symbol}:{normalize_strategy_name(strategy)}"
-
-
-def get_symbol_lock(symbol: str) -> threading.RLock:
-    with symbol_locks_guard:
-        if symbol not in symbol_locks:
-            symbol_locks[symbol] = threading.RLock()
-        return symbol_locks[symbol]
 
 
 def target_to_side_qty(target: int) -> tuple[str, int]:
@@ -363,13 +403,29 @@ def strategy_snapshot(
     return sorted(records, key=lambda item: item.get("strategy", ""))
 
 
+def configured_accounts() -> set[str]:
+    return {a for a in ([SIM_ACCOUNT] if TRADING_MODE == "SIM" else
+                        [ACCOUNT_1, ACCOUNT_2, ACCOUNT_3]) if a}
+
+
+def dedicated_account() -> bool:
+    slots = ({"1": SIM_ACCOUNT} if TRADING_MODE == "SIM" else
+             {"1": ACCOUNT_1, "2": ACCOUNT_2, "3": ACCOUNT_3})
+    return current_account() in {
+        slots[x] for x in AUTOMATION_ONLY_SLOTS if slots.get(x)
+    }
+
+
 def known_account_symbols(state: dict[str, Any]) -> list[tuple[str, str]]:
     pairs = {
         (record.get("account"), record.get("symbol"))
         for record in state["strategies"].values()
         if record.get("account") and record.get("symbol")
     }
-    return sorted(pairs)
+    for key in set(state["stops"]) | set(state["pending_orders"]):
+        if ":" in key:
+            pairs.add(tuple(key.split(":", 1)))
+    return sorted((a, v) for a, v in pairs if a in configured_accounts())
 
 
 def get_stop_id(state: dict[str, Any], symbol: str) -> str | None:
@@ -642,6 +698,8 @@ def parse_event(data: dict[str, Any]) -> dict[str, Any]:
             "broker_stop_dollars must be numeric"
         ) from exc
 
+    if not math.isfinite(stop_dollars):
+        raise ValueError("broker_stop_dollars must be finite")
     received_time_ms = int(sleep_time.time() * 1000)
     raw_event_time = data.get("event_time_ms")
 
@@ -779,7 +837,10 @@ def broker_position(
             f"{response.text}"
         )
 
-    for position in response.json().get("Positions", []):
+    payload = response.json()
+    if payload.get("Errors") or not isinstance(payload.get("Positions"), list):
+        raise RuntimeError("Broker positions incomplete; refusing to assume flat")
+    for position in payload["Positions"]:
         if str(position.get("Symbol", "")).upper() != symbol.upper():
             continue
 
@@ -810,6 +871,8 @@ def broker_position(
 def accepted_order_response(payload: dict[str, Any]) -> bool:
     orders = payload.get("Orders", [])
 
+    if payload.get("Errors"):
+        return False
     for order in orders:
         error = str(order.get("Error", "")).upper()
         message = str(order.get("Message", "")).lower()
@@ -837,7 +900,8 @@ def submit_order(
     action: str,
     quantity: int,
     order_type: str = "Market",
-    stop_price: float | None = None
+    stop_price: float | None = None,
+    confirm_id: str | None = None
 ) -> dict[str, Any]:
     if quantity <= 0:
         return {
@@ -856,6 +920,8 @@ def submit_order(
 
     if stop_price is not None:
         payload["StopPrice"] = str(stop_price)
+    if confirm_id:
+        payload["OrderConfirmID"] = confirm_id
 
     log(f"ORDER PAYLOAD: {payload}")
 
@@ -893,7 +959,7 @@ def cancel_order(order_id: str) -> dict[str, Any]:
     )
 
     log(
-        f"CANCEL ORDER {order_id}: "
+        f"CANCEL ORDER {order_id} account={current_account()}: "
         f"{response.status_code} {response.text}"
     )
 
@@ -903,19 +969,325 @@ def cancel_order(order_id: str) -> dict[str, Any]:
     }
 
 
-def cancel_tracked_stop(
-    state: dict[str, Any],
-    symbol: str
-) -> dict[str, Any]:
-    order_id = get_stop_id(state, symbol)
+# TradeStation v3 Get Orders returns today's orders plus still-open older
+# orders. Unknown/nonfinal statuses are intentionally treated as unresolved.
+TERMINAL_ORDER_STATES = {"FLL", "FLP", "OUT", "REJ", "EXP", "CAN",
+                         "FILLED", "CANCELED", "CANCELLED", "REJECTED", "EXPIRED"}
+LIVE_STOP_STATES = {"ACK", "RECEIVED", "WORKING"}
 
-    if not order_id:
-        return {"status": "no tracked stop"}
 
-    result = cancel_order(order_id)
-    clear_stop_id(state, symbol)
+class SafetyBlock(RuntimeError):
+    pass
+
+
+def order_id_of(row: dict[str, Any]) -> str:
+    return str(row.get("OrderID", "")).strip()
+
+
+def order_status(row: dict[str, Any]) -> str:
+    return str(row.get("Status", "")).strip().upper()
+
+
+def order_terminal(row: dict[str, Any]) -> bool:
+    return order_status(row) in TERMINAL_ORDER_STATES
+
+
+def broker_orders(symbol: str) -> dict[str, dict[str, Any]]:
+    """Complete, paginated order snapshot; never interpret an API error as empty."""
+    rows: dict[str, dict[str, Any]] = {}
+    token = None
+    seen_tokens = set()
+    for _ in range(50):
+        params = {"symbol": symbol, "pageSize": 600}
+        if token:
+            params["nextToken"] = token
+        response = requests.get(
+            f"{BASE_URL}/brokerage/accounts/{current_account()}/orders",
+            headers=headers(), params=params, timeout=REQUEST_TIMEOUT_SECONDS
+        )
+        if response.status_code != 200:
+            raise SafetyBlock(f"Order lookup failed HTTP {response.status_code}; no order sent")
+        data = response.json()
+        if not isinstance(data, dict) or data.get("Errors") or not isinstance(data.get("Orders"), list):
+            raise SafetyBlock("Incomplete broker order lookup; no order sent")
+        for row in data["Orders"]:
+            if not isinstance(row, dict) or not order_id_of(row):
+                raise SafetyBlock("Unrecognized broker order record")
+            if str(row.get("AccountID", "")) != current_account():
+                raise SafetyBlock("Order lookup returned wrong account")
+            legs = row.get("Legs")
+            if not isinstance(legs, list) or not legs:
+                if not order_terminal(row):
+                    raise SafetyBlock("Active order has no readable symbol legs")
+                continue
+            if not any(str(leg.get("Symbol", "")).upper() == symbol.upper() for leg in legs):
+                continue
+            rows[order_id_of(row)] = row
+        token = data.get("NextToken") or data.get("nextToken")
+        if not token:
+            return rows
+        if token in seen_tokens:
+            raise SafetyBlock("Incomplete order pagination")
+        seen_tokens.add(token)
+    raise SafetyBlock("Order lookup exceeded page safety limit")
+
+
+def ledger_key(symbol: str, order_id: str) -> str:
+    return f"{account_symbol_key(symbol)}:{order_id}"
+
+
+def own_order(state: dict[str, Any], symbol: str, order_id: str, kind: str) -> None:
+    state["order_ledger"].setdefault(ledger_key(symbol, order_id), {
+        "account": current_account(), "symbol": symbol, "order_id": order_id,
+        "kind": kind, "recorded_at": iso_now()
+    })
+
+
+def migrate_tracked_stop(state: dict[str, Any], symbol: str) -> None:
+    oid = get_stop_id(state, symbol)
+    if oid and ledger_key(symbol, oid) not in state["order_ledger"]:
+        own_order(state, symbol, oid, "StopMarket")
+        save_state(state)
+
+
+def stop_owned(state: dict[str, Any], symbol: str, oid: str) -> bool:
+    return (oid == get_stop_id(state, symbol) or
+            state["order_ledger"].get(ledger_key(symbol, oid), {}).get("kind") == "StopMarket")
+
+
+def plain_stop(row: dict[str, Any]) -> bool:
+    """Only this bot's ordinary single-leg DAY stop style is eligible for adoption."""
+    return (
+        str(row.get("OrderType", "")).upper() == "STOPMARKET"
+        and str(row.get("Duration", "")).upper() == "DAY"
+        and len(row.get("Legs", [])) == 1
+        and not row.get("ConditionalOrders")
+        and not row.get("GroupName")
+        and not row.get("TrailingStop")
+        and not row.get("AdvancedOptions")
+    )
+
+
+def classify_working(state: dict[str, Any], symbol: str, rows: dict[str, dict[str, Any]]
+                     ) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Return controllable stops and blockers. Never adopt manual orders by default."""
+    migrate_tracked_stop(state, symbol)
+    stops, blockers = {}, []
+    for oid, row in rows.items():
+        if order_terminal(row):
+            continue
+        if stop_owned(state, symbol, oid):
+            stops[oid] = row
+        elif dedicated_account() and plain_stop(row):
+            own_order(state, symbol, oid, "StopMarket")
+            save_state(state)
+            stops[oid] = row
+            log(f"ADOPT AUTO-ONLY STOP account={current_account()} {symbol} order={oid}")
+        else:
+            blockers.append(oid)
+    return stops, blockers
+
+
+def ensure_tracked_visible(state: dict[str, Any], symbol: str, rows: dict[str, Any]) -> None:
+    oid = get_stop_id(state, symbol)
+    if not oid or oid in rows:
+        return
+    # An old DAY order may be absent once the trading date has rolled.
+    # Fail closed for a same-day missing order: an accepted cancel or missing
+    # row is not a final state. Require explicit broker/manual review.
+    details = state["stop_details"].get(account_symbol_key(symbol), {})
+    updated = str(details.get("updated_at", ""))
+    if updated and updated[:10] < now_local().date().isoformat():
+        # Prior-day orders which remain active are included in Get Orders;
+        # absence of an older DAY order in two complete snapshots permits
+        # clearing only the pointer, not deleting the ownership ledger.
+        if oid in broker_orders(symbol):
+            raise SafetyBlock(f"Tracked order {oid} appeared on second lookup")
+        clear_stop_id(state, symbol)
+        save_state(state)
+        return
+    raise SafetyBlock(f"Tracked stop {oid} missing from current broker snapshot; manual review")
+
+
+def journal_submit(state: dict[str, Any], symbol: str, action: str, quantity: int,
+                   order_type: str, *, stop_price: float | None = None,
+                   before: int | None = None, expected: int | None = None) -> dict[str, Any]:
+    """Persist intent BEFORE POST. A timeout / unknown response blocks resubmission."""
+    key = account_symbol_key(symbol)
+    if key in state["pending_orders"]:
+        raise SafetyBlock("Previous order outcome unresolved; no additional order")
+    pending = {
+        "kind": order_type, "confirm_id": "BOT" + uuid.uuid4().hex[:19],
+        "account": current_account(), "symbol": symbol, "action": action,
+        "quantity": quantity, "stop_price": stop_price, "before": before,
+        "expected": expected, "created_at": iso_now()
+    }
+    state["pending_orders"][key] = pending
     save_state(state)
-    return result
+    result = submit_order(symbol=symbol, action=action, quantity=quantity,
+                          order_type=order_type, stop_price=stop_price,
+                          confirm_id=pending["confirm_id"])
+    oid = extract_order_id(result.get("response", {}))
+    if result["accepted"] and oid:
+        pending["order_id"] = oid
+        own_order(state, symbol, oid, order_type)
+        save_state(state)
+        return result
+    response = result.get("response", {})
+    errors = list(response.get("Orders", [])) + list(response.get("Errors", []))
+    explicit_rejection = not result["accepted"] and any(
+        str(e.get("Error", "")).upper() in {"FAILED", "REJECTED", "ERROR"}
+        for e in errors if isinstance(e, dict)
+    )
+    if explicit_rejection:
+        state["pending_orders"].pop(key, None)
+        save_state(state)
+        return result
+    raise SafetyBlock(f"{order_type} submission outcome unknown; do not resubmit "
+                      f"confirm_id={pending['confirm_id']}")
+
+
+def pending_resolved(state: dict[str, Any], symbol: str, rows: dict[str, Any],
+                     actual: int) -> bool:
+    key = account_symbol_key(symbol)
+    pending = state["pending_orders"].get(key)
+    if not pending:
+        return True
+    oid = pending.get("order_id")
+    row = rows.get(oid)
+    if not row:
+        # No order ID after timeout/crash is intentionally quarantined.
+        return False
+    status = order_status(row)
+    if pending["kind"] == "StopMarket":
+        if status not in LIVE_STOP_STATES and not order_terminal(row):
+            return False
+    else:
+        if not order_terminal(row):
+            return False
+        # A final market order can precede the updated position snapshot.
+        # Use executed quantity, not the originally requested quantity.
+        try:
+            if len(row["Legs"]) != 1:
+                return False
+            executed = int(row["Legs"][0]["ExecQuantity"])
+            before = int(pending["before"])
+            if not 0 <= executed <= int(pending["quantity"]):
+                return False
+            expected = before + (executed if pending["action"] == "BUY" else -executed)
+        except (KeyError, ValueError, TypeError):
+            return False
+        if actual != expected:
+            return False
+    state["pending_orders"].pop(key)
+    save_state(state)
+    log(f"ORDER VERIFIED account={current_account()} {symbol} id={oid} status={status}")
+    return True
+
+
+def wait_pending(state: dict[str, Any], symbol: str, seconds: float
+                 ) -> tuple[bool, int, dict[str, Any]]:
+    deadline = sleep_time.monotonic() + seconds
+    while True:
+        rows = broker_orders(symbol)
+        actual, _ = broker_position(symbol)
+        if pending_resolved(state, symbol, rows, actual):
+            return True, actual, rows
+        if sleep_time.monotonic() >= deadline:
+            return False, actual, rows
+        sleep_time.sleep(0.75)
+
+
+def cancel_verified(state: dict[str, Any], symbol: str, ids: set[str],
+                    rows: dict[str, Any]) -> dict[str, Any]:
+    """Keep all IDs until explicit terminal status. A cancel response is not proof."""
+    if not ids:
+        return rows
+    actual_before, _ = broker_position(symbol)
+    executions_before = {}
+    for oid in sorted(ids):
+        row = rows.get(oid)
+        if not row:
+            raise SafetyBlock(f"Order {oid} missing before cancellation")
+        try:
+            leg = row["Legs"][0]
+            if len(row["Legs"]) != 1:
+                raise ValueError("multiple legs")
+            executions_before[oid] = int(leg["ExecQuantity"])
+            if executions_before[oid] and not order_terminal(row):
+                raise SafetyBlock(f"Stop {oid} already partially filled; manual review")
+        except (KeyError, ValueError, TypeError, IndexError) as exc:
+            raise SafetyBlock(f"Unreadable execution quantity for {oid}") from exc
+    for oid in sorted(ids):
+        row = rows.get(oid)
+        if row and not order_terminal(row):
+            # UCN is cancel pending; don't spam a second cancellation.
+            if order_status(row) != "UCN":
+                try:
+                    cancel_order(oid)
+                except Exception as exc:
+                    log(f"CANCEL REQUEST ERROR account={current_account()} {symbol} {oid}: {exc}")
+    deadline = sleep_time.monotonic() + STOP_CANCEL_CONFIRM_SECONDS
+    while True:
+        if all(oid in rows and order_terminal(rows[oid]) for oid in ids):
+            signed_fill = 0
+            for oid in ids:
+                try:
+                    leg = rows[oid]["Legs"][0]
+                    change = int(leg["ExecQuantity"]) - executions_before[oid]
+                    if change < 0 or str(leg["BuyOrSell"]).upper() not in {"BUY", "SELL"}:
+                        raise ValueError("inconsistent execution")
+                    signed_fill += change if str(leg["BuyOrSell"]).upper() == "BUY" else -change
+                except (KeyError, ValueError, TypeError, IndexError) as exc:
+                    raise SafetyBlock(f"Unreadable final execution for {oid}") from exc
+            if signed_fill:
+                expected = actual_before + signed_fill
+                settled, _ = wait_for_position(symbol, expected, POSITION_SETTLE_SECONDS)
+                if settled != expected:
+                    # Do not discard any ID or send another delta against a stale position.
+                    raise SafetyBlock(f"Stop filled while canceling; waiting for broker position {expected:+d}")
+                log(f"STOP FILL DURING CANCEL account={current_account()} {symbol} "
+                    f"delta={signed_fill:+d} position={settled:+d}")
+            log(f"CANCEL VERIFIED account={current_account()} {symbol} ids={sorted(ids)}")
+            return rows
+        if sleep_time.monotonic() >= deadline:
+            unresolved = [oid for oid in ids if oid not in rows or not order_terminal(rows[oid])]
+            raise SafetyBlock(f"Stop cancellation unresolved {unresolved}; no new order")
+        sleep_time.sleep(0.75)
+        rows = broker_orders(symbol)
+
+
+def cancel_tracked_stop(state: dict[str, Any], symbol: str,
+                        rows: dict[str, Any] | None = None) -> dict[str, Any]:
+    # Despite the legacy function name this audits ALL known bot stop IDs.
+    rows = broker_orders(symbol) if rows is None else rows
+    ensure_tracked_visible(state, symbol, rows)
+    stops, blockers = classify_working(state, symbol, rows)
+    if blockers and stops:
+        # If exposure remains, don't remove its protection just because an
+        # unrelated/manual working order prevents the planned delta.
+        actual_now, _ = broker_position(symbol)
+        if actual_now != 0:
+            raise SafetyBlock(f"Unowned working orders {blockers}; existing protection retained")
+    if stops:
+        rows = cancel_verified(state, symbol, set(stops), rows)
+    oid = get_stop_id(state, symbol)
+    if oid and oid in rows and order_terminal(rows[oid]):
+        if order_status(rows[oid]) in {"FLL", "FLP", "FILLED"}:
+            position_now, _ = broker_position(symbol)
+            details = state["stop_details"].get(account_symbol_key(symbol), {})
+            side = details.get("side")
+            if (side == "LONG" and position_now > 0) or (side == "SHORT" and position_now < 0):
+                raise SafetyBlock(f"Filled stop {oid} but broker still reports protected-side exposure; "
+                                  "manual review before another delta")
+        clear_stop_id(state, symbol)
+        save_state(state)
+    stops_after, blockers_after = classify_working(state, symbol, rows)
+    if stops_after or blockers_after:
+        raise SafetyBlock(f"Working orders remain account={current_account()} {symbol}: "
+                          f"bot_stops={list(stops_after)}, unowned={blockers_after}")
+    return {"status": "flat orders verified" if not stops else "stop cancellations verified",
+            "canceled_ids": sorted(stops)}
 
 
 def wait_for_position(
@@ -1015,109 +1387,97 @@ def effective_net_stop_dollars(
     return max(1.0, total_risk)
 
 
-def place_protective_stop(
-    state: dict[str, Any],
-    symbol: str,
-    desired_target: int
-) -> dict[str, Any]:
+def stop_matches(row: dict[str, Any], action: str, quantity: int, price: float) -> bool:
+    try:
+        leg = row["Legs"][0]
+        return (
+            order_status(row) in LIVE_STOP_STATES
+            and str(row.get("OrderType", "")).upper() == "STOPMARKET"
+            and len(row["Legs"]) == 1
+            and str(leg.get("BuyOrSell", "")).upper() == action
+            and int(leg["QuantityRemaining"]) == quantity
+            and int(leg.get("ExecQuantity", 0)) == 0
+            and abs(float(row["StopPrice"]) - price) < 0.000001
+        )
+    except (KeyError, TypeError, ValueError, IndexError):
+        return False
+
+
+def place_protective_stop(state: dict[str, Any], symbol: str, desired_target: int
+                          ) -> dict[str, Any]:
+    rows = broker_orders(symbol)
+    actual, average_price = broker_position(symbol)
+    if not pending_resolved(state, symbol, rows, actual):
+        raise SafetyBlock("Unresolved order; cannot replace stop")
+    if actual == 0:
+        # Even if new stop creation is disabled, cancel orphaned owned stops.
+        return cancel_tracked_stop(state, symbol, rows)
+    if actual != desired_target or average_price is None:
+        raise SafetyBlock("Broker position not synchronized; protective stop unchanged")
     if not BROKER_STOP_ENABLED:
         return {"status": "disabled"}
-
-    if desired_target == 0:
-        return cancel_tracked_stop(state, symbol)
-
-    actual, average_price = broker_position(symbol)
-
-    if actual != desired_target or average_price is None:
-        return {
-            "status": "not placed",
-            "reason": "Broker position is not synchronized",
-            "actual": actual,
-            "desired": desired_target
-        }
-
+    ensure_tracked_visible(state, symbol, rows)
+    stops, blockers = classify_working(state, symbol, rows)
+    old_id = get_stop_id(state, symbol)
+    if old_id in rows and order_status(rows[old_id]) in {"FLL", "FLP", "FILLED"}:
+        raise SafetyBlock(f"Previous stop {old_id} filled; position update not yet reconciled")
+    if blockers:
+        raise SafetyBlock(f"Unowned working orders {blockers}; no new protective stop")
     specs = futures_specs(symbol)
     quantity = abs(actual)
     side = "LONG" if actual > 0 else "SHORT"
-    risk_dollars = effective_net_stop_dollars(
-        state,
-        symbol,
-        desired_target
+    action = "SELL" if actual > 0 else "BUY"
+    risk_dollars = effective_net_stop_dollars(state, symbol, desired_target)
+    distance = risk_dollars / (quantity * specs["point_value"])
+    price = round_stop_to_tick(
+        average_price - distance if actual > 0 else average_price + distance,
+        side, specs["tick_size"]
     )
-    distance = risk_dollars / (
-        quantity * specs["point_value"]
-    )
-
-    raw_stop = (
-        average_price - distance
-        if side == "LONG"
-        else average_price + distance
-    )
-    stop_price = round_stop_to_tick(
-        raw_stop,
-        side,
-        specs["tick_size"]
-    )
-    action = "SELL" if side == "LONG" else "BUY"
-
-    if stop_is_unchanged(
-        state,
-        symbol,
-        side=side,
-        quantity=quantity,
-        average_price=average_price,
-        stop_price=stop_price,
-        risk_dollars=risk_dollars
-    ):
-        return {
-            "status": "unchanged",
-            "side": side,
-            "quantity": quantity,
-            "average_price": average_price,
-            "stop_price": stop_price,
-            "risk_dollars": risk_dollars,
-            "order_id": get_stop_id(state, symbol)
-        }
-
-    cancel_result = cancel_tracked_stop(state, symbol)
-
-    result = submit_order(
-        symbol=symbol,
-        action=action,
-        quantity=quantity,
-        order_type="StopMarket",
-        stop_price=stop_price
-    )
-
-    if result["accepted"]:
-        order_id = extract_order_id(result["response"])
-        if order_id:
-            set_stop_id(
-                state,
-                symbol,
-                order_id,
-                side=side,
-                quantity=quantity,
-                average_price=average_price,
-                stop_price=stop_price,
-                risk_dollars=risk_dollars
-            )
+    # Adopt/keep ONE broker-confirmed matching stop and cancel duplicates.
+    matches = [oid for oid, row in stops.items() if stop_matches(row, action, quantity, price)]
+    tracked = get_stop_id(state, symbol)
+    keep = tracked if tracked in matches else (sorted(matches)[0] if matches else None)
+    remove_ids = set(stops) - ({keep} if keep else set())
+    if remove_ids:
+        rows = cancel_verified(state, symbol, remove_ids, rows)
+        fresh_actual, fresh_average = broker_position(symbol)
+        if fresh_actual != actual or fresh_average != average_price:
+            raise SafetyBlock("Position changed while removing duplicate/old stops; no replacement")
+        stops, blockers = classify_working(state, symbol, rows)
+        if blockers or set(stops) != ({keep} if keep else set()):
+            raise SafetyBlock("Unexpected working order after stop cleanup")
+        previous_id = get_stop_id(state, symbol)
+        if previous_id and previous_id != keep and previous_id in rows and order_terminal(rows[previous_id]):
+            clear_stop_id(state, symbol)
             save_state(state)
-
-    return {
-        "status": (
-            "submitted"
-            if result["accepted"]
-            else "rejected"
-        ),
-        "side": side,
-        "quantity": quantity,
-        "average_price": average_price,
-        "stop_price": stop_price,
-        "risk_dollars": risk_dollars,
-        "cancel_previous": cancel_result,
-        "order": result
-    }
+    if keep:
+        if not stop_matches(rows[keep], action, quantity, price):
+            raise SafetyBlock("Retained stop changed during cancellation")
+        if not stop_is_unchanged(state, symbol, side=side, quantity=quantity,
+                                 average_price=average_price, stop_price=price,
+                                 risk_dollars=risk_dollars):
+            set_stop_id(state, symbol, keep, side=side, quantity=quantity,
+                        average_price=average_price, stop_price=price, risk_dollars=risk_dollars)
+            save_state(state)
+        return {"status": "unchanged", "order_id": keep, "stop_price": price}
+    # No working stop or other market/limit order can remain at this point.
+    fresh_actual, fresh_average = broker_position(symbol)
+    if fresh_actual != actual or fresh_average != average_price:
+        raise SafetyBlock("Position changed before protective-stop submission")
+    result = journal_submit(state, symbol, action, quantity, "StopMarket", stop_price=price)
+    if not result["accepted"]:
+        raise SafetyBlock("Protective stop rejected; check position immediately")
+    oid = extract_order_id(result["response"])
+    set_stop_id(state, symbol, oid, side=side, quantity=quantity,
+                average_price=average_price, stop_price=price, risk_dollars=risk_dollars)
+    save_state(state)
+    verified, position_now, rows = wait_pending(state, symbol, STOP_CANCEL_CONFIRM_SECONDS)
+    if not verified or position_now != actual or not stop_matches(rows.get(oid, {}), action, quantity, price):
+        raise SafetyBlock(f"Protective stop {oid} not confirmed working; no duplicate submitted")
+    log(f"STOP VERIFIED account={current_account()} {symbol} id={oid} "
+        f"{action} {quantity} @ {price}")
+    return {"status": "submitted and verified", "order_id": oid,
+            "stop_price": price, "risk_dollars": risk_dollars}
 
 
 # =========================================================
@@ -1178,293 +1538,189 @@ def record_actual_position(
     runtime["last_actual_observed_at"] = iso_now()
 
 
-def clear_targets_after_external_flat(
-    state: dict[str, Any],
-    symbol: str,
-    *,
-    reason: str
-) -> None:
+def clear_targets_after_external_flat(state: dict[str, Any], symbol: str, *, reason: str) -> None:
     today = now_local().date().isoformat()
     clear_symbol_targets(state, symbol, today)
     state["symbol_session_dates"][account_symbol_key(symbol)] = today
-    clear_stop_id(state, symbol)
+    # Never discard a stop pointer simply because the position became flat.
     state["last_results"][account_symbol_key(symbol)] = {
-        "status": "targets cleared",
-        "symbol": symbol,
-        "reason": reason,
-        "time": iso_now()
+        "status": "targets cleared", "symbol": symbol, "reason": reason, "time": iso_now()
     }
     save_state(state)
 
 
-def reconcile_symbol(
-    symbol: str,
-    *,
-    reason: str,
-    force: bool = False,
-    allow_market_order: bool = False
-) -> dict[str, Any]:
-    """
-    Event-driven safety model:
-
-    - TradingView events may change the broker position.
-    - Periodic reconciliation NEVER submits a market order.
-    - If a tracked stop or manual action flattens the broker, old strategy
-      targets are cleared so the bot cannot automatically re-enter.
-    - Periodic reconciliation only verifies state and maintains an
-      unchanged protective stop.
-    """
-    # Use the same account+symbol lock as apply_event(). This prevents the
-    # periodic monitor from clearing a new TradingView target before its
-    # entry order has been submitted.
-    with get_symbol_lock(account_symbol_key(symbol)):
+def reconcile_symbol(symbol: str, *, reason: str, force: bool = False,
+                     allow_market_order: bool = False) -> dict[str, Any]:
+    """One serialized account/symbol operation with broker order verification."""
+    with trade_transaction():
         state = load_state()
-        desired = desired_net_target(state, symbol)
-
-        if abs(desired) > MAX_NET_CONTRACTS:
-            result = {
-                "status": "blocked",
-                "reason": (
-                    f"Desired net {desired} exceeds "
-                    f"MAX_NET_CONTRACTS={MAX_NET_CONTRACTS}"
-                ),
-                "symbol": symbol,
-                "time": iso_now()
-            }
-            state["last_results"][account_symbol_key(symbol)] = result
-            save_state(state)
-            log(f"BLOCKED {symbol}: {result['reason']}")
-            return result
-
-        actual_before, _ = broker_position(symbol)
-        delta = desired - actual_before
+        key = account_symbol_key(symbol)
         runtime = runtime_record(state, symbol)
-        previous_actual = runtime.get("last_actual_position")
-        runtime["last_reconcile_at"] = iso_now()
+        account = current_account()
+        desired = desired_net_target(state, symbol)
+        if desired != 0 or allow_market_order:
+            runtime["flat_drift_candidate"] = None
+        actual = None
 
-        # PERIODIC / STARTUP MONITORING: never place market orders.
-        if not allow_market_order:
-            # A genuine external flatten requires evidence that the broker
-            # PREVIOUSLY held a non-zero position and is NOW flat. Seeing
-            # desired != 0 and actual == 0 alone is also normal for a fresh
-            # entry before its market order has filled.
-            external_flat = (
-                desired != 0
-                and actual_before == 0
-                and previous_actual is not None
-                and int(previous_actual) != 0
-                and not order_cooldown_active(state, symbol)
-            )
+        def finish(status: str, **extra: Any) -> dict[str, Any]:
+            result = {"status": status, "account": account, "symbol": symbol,
+                      "desired": desired, "actual": actual, "reason": reason,
+                      "time": iso_now(), **extra}
+            state["last_results"][key] = result
+            runtime["last_reconcile_at"] = iso_now()
+            runtime["last_error"] = None if status in {"synchronized", "external flat accepted"} else result
+            save_state(state)
+            return result
 
-            if external_flat:
-                old_actual = int(previous_actual)
-                clear_targets_after_external_flat(
-                    state,
-                    symbol,
-                    reason=(
-                        f"broker position changed {old_actual:+d}->+0 while "
-                        "strategy targets remained active; treated as "
-                        "stop/manual close"
-                    )
-                )
-                log(
-                    f"EXTERNAL FLAT {symbol}: broker {old_actual:+d}->+0; "
-                    f"old desired {desired:+d}; targets cleared; "
-                    "waiting for a new webhook"
-                )
-                return {
-                    "status": "external flat accepted",
-                    "symbol": symbol,
-                    "old_desired": desired,
-                    "previous_actual": old_actual,
-                    "actual": 0,
-                    "reason": reason,
-                    "time": iso_now()
-                }
+        try:
+            if abs(desired) > MAX_NET_CONTRACTS:
+                raise SafetyBlock(f"Desired net {desired} exceeds MAX_NET_CONTRACTS")
+            migrate_tracked_stop(state, symbol)
+            rows = broker_orders(symbol)
+            actual, _ = broker_position(symbol)
+            if BROKER_STOP_ENABLED and desired:
+                futures_specs(symbol)  # Never open an instrument without known stop economics.
+            if not pending_resolved(state, symbol, rows, actual):
+                raise SafetyBlock("Order outcome still pending; no additional order")
+            previous = runtime.get("last_actual_position")
 
-            # Preserve this observation for the next monitor pass. This is
-            # deliberately done after the external-flat test.
-            record_actual_position(state, symbol, actual_before)
+            # A normal protective-stop fill/manual close must not reopen via
+            # a heartbeat. Confirm flat twice before clearing nonzero targets.
+            if (not allow_market_order and desired != 0 and actual == 0
+                    and previous not in (None, 0)
+                    and not order_cooldown_active(state, symbol)):
+                sleep_time.sleep(0.25)
+                actual, _ = broker_position(symbol)
+                if actual == 0:
+                    clear_targets_after_external_flat(state, symbol, reason="confirmed external flat")
+                    desired = 0
+                    record_actual_position(state, symbol, actual)
+                    cleanup = cancel_tracked_stop(state, symbol)
+                    log(f"EXTERNAL FLAT account={account} {symbol}; "
+                        "targets cleared, no automatic reentry")
+                    return finish("external flat accepted", protective_stop=cleanup)
+            record_actual_position(state, symbol, actual)
 
-            # When synchronized, only ensure the current stop exists.
-            if delta == 0:
-                stop_result = place_protective_stop(
-                    state,
-                    symbol,
-                    desired
-                )
-                result = {
-                    "status": "synchronized",
-                    "symbol": symbol,
-                    "desired": desired,
-                    "actual_before": actual_before,
-                    "actual_after": actual_before,
-                    "delta": 0,
-                    "protective_stop": stop_result,
-                    "reason": reason,
-                    "time": iso_now()
-                }
-                state["last_results"][account_symbol_key(symbol)] = result
-                save_state(state)
+            # Detect orphaned stops on any flat broker, even across sessions.
+            if actual == 0:
+                cleanup = cancel_tracked_stop(state, symbol, rows)
+                if cleanup["canceled_ids"]:
+                    actual, _ = broker_position(symbol)
+                    if actual != 0:
+                        raise SafetyBlock("Position changed during flat-order cleanup; check broker")
 
-                # Quiet heartbeat, at most once per configured interval.
+            if desired == actual:
+                runtime["flat_drift_candidate"] = None
+                runtime["last_drift_signature"] = None
+                stop = ({"status": "flat orders verified"} if actual == 0
+                        else place_protective_stop(state, symbol, desired))
                 now_epoch = sleep_time.time()
-                last_heartbeat = float(
-                    runtime.get("last_heartbeat_epoch", 0.0)
-                )
-                if now_epoch - last_heartbeat >= HEARTBEAT_INTERVAL_SECONDS:
-                    log(
-                        f"HEARTBEAT {symbol}: desired={desired:+d} "
-                        f"actual={actual_before:+d} stop="
-                        f"{stop_result.get('status')}"
-                    )
+                if allow_market_order or now_epoch - float(runtime.get("last_heartbeat_epoch", 0)) >= HEARTBEAT_INTERVAL_SECONDS:
+                    log(f"HEARTBEAT account={account} {symbol}: desired={desired:+d} "
+                        f"actual={actual:+d} stop={stop.get('status')}")
                     runtime["last_heartbeat_epoch"] = now_epoch
-                    save_state(state)
+                return finish("synchronized", protective_stop=stop)
 
-                return result
+            # Periodic market orders remain prohibited except an explicitly
+            # enabled, dedicated-account, confirmed FLAT-target emergency.
+            if not allow_market_order:
+                signature = f"{desired}:{actual}"
+                if runtime.get("last_drift_signature") != signature:
+                    log(f"POSITION DRIFT account={account} {symbol}: desired={desired:+d} "
+                        f"actual={actual:+d}; NO ORDER SENT")
+                    runtime["last_drift_signature"] = signature
+                if desired == 0:
+                    # Remove leftover bot stops even when not auto-flattening.
+                    cancel_tracked_stop(state, symbol, rows)
+                    confirmed, _ = broker_position(symbol)
+                    if confirmed != actual:
+                        runtime["flat_drift_candidate"] = None
+                        actual = confirmed
+                        record_actual_position(state, symbol, actual)
+                        return finish("position changed during orphan cleanup")
+                    if AUTO_FLATTEN_UNEXPECTED and dedicated_account() and abs(actual) <= MAX_NET_CONTRACTS:
+                        candidate = runtime.get("flat_drift_candidate")
+                        if candidate == actual and not order_cooldown_active(state, symbol):
+                            log(f"EMERGENCY FLAT account={account} {symbol} actual={actual:+d}")
+                            allow_market_order = True
+                        else:
+                            runtime["flat_drift_candidate"] = actual
+                    else:
+                        runtime["flat_drift_candidate"] = None
+                if not allow_market_order:
+                    return finish("drift detected - no automatic order")
+            runtime["flat_drift_candidate"] = None
 
-            # Non-flat mismatch: report once per changed mismatch, but do not
-            # trade. A fresh TradingView event is required to change exposure.
-            signature = f"{desired}:{actual_before}"
-            if runtime.get("last_drift_signature") != signature:
-                log(
-                    f"POSITION DRIFT {symbol}: desired={desired:+d} "
-                    f"actual={actual_before:+d}; NO ORDER SENT; "
-                    "waiting for a new webhook or manual reconcile"
-                )
-                runtime["last_drift_signature"] = signature
+            # Never issue a market delta until all prior stops have actually
+            # ended and every working order on that account/symbol is resolved.
+            before = actual
+            cancel_result = cancel_tracked_stop(state, symbol, broker_orders(symbol))
+            actual, _ = broker_position(symbol)
+            if actual != before:
+                record_actual_position(state, symbol, actual)
+                # Prior stop may have filled while cancellation was pending.
+                # On an entry/reversal, do not blindly re-enter or reverse.
+                if desired != 0:
+                    if actual == 0:
+                        clear_targets_after_external_flat(state, symbol, reason="stop filled during cancellation")
+                        desired = 0
+                    raise SafetyBlock("Position changed during stop cancellation; fresh signal required")
+            delta = desired - actual
+            if delta == 0:
+                return finish("synchronized", protective_stop=place_protective_stop(state, symbol, desired))
+            if abs(delta) > 2 * MAX_NET_CONTRACTS or abs(actual) > MAX_NET_CONTRACTS:
+                raise SafetyBlock("Unexpected broker exposure exceeds safe order bounds")
+            # Check again immediately before transmitting a market order.
+            final_rows = broker_orders(symbol)
+            stops, blockers = classify_working(state, symbol, final_rows)
+            if stops or blockers:
+                raise SafetyBlock(f"Working orders before entry/exit: {list(stops) + blockers}")
+            final_actual, _ = broker_position(symbol)
+            if final_actual != actual:
+                raise SafetyBlock("Position changed immediately before market order")
+            log(f"TARGET CHANGE account={account} {symbol}: desired={desired:+d} "
+                f"actual={actual:+d} delta={delta:+d} | {reason}")
+            action = "BUY" if delta > 0 else "SELL"
+            stamp_order_time(state, symbol)
+            result = journal_submit(state, symbol, action, abs(delta), "Market",
+                                    before=actual, expected=desired)
+            if not result["accepted"]:
+                actual, _ = broker_position(symbol)
+                # Preserve protection only where broker exposure equals target;
+                # otherwise do not guess ownership or size of manual exposure.
+                if actual:
+                    try:
+                        place_protective_stop(state, symbol, actual)
+                    except Exception as exc:
+                        log(f"PROTECTION ERROR account={account} {symbol}: {exc}")
+                return finish("order rejected", order=result)
+            verified, actual, rows = wait_pending(state, symbol, POSITION_SETTLE_SECONDS)
+            record_actual_position(state, symbol, actual)
+            if not verified:
+                raise SafetyBlock("Market fill not verified; no duplicate market/stop order")
+            # A partial fill requires supervision; never chase the missing qty.
+            if actual != desired:
+                if actual:
+                    place_protective_stop(state, symbol, actual)
+                return finish("broker fill differs from target - manual review", order=result)
+            stop = place_protective_stop(state, symbol, desired)
+            actual, _ = broker_position(symbol)
+            if actual != desired:
+                raise SafetyBlock("Broker position changed during post-fill protection")
+            log(f"ORDER COMPLETE account={account} {symbol}: broker={actual:+d} "
+                f"stop={stop.get('status')}")
+            return finish("synchronized", order=result, protective_stop=stop,
+                          cancel_previous_stop=cancel_result)
+        except Exception as exc:
+            log(f"SAFETY BLOCK account={account} {symbol}: {exc}")
+            return finish("safety blocked - manual review", message=str(exc))
 
-            result = {
-                "status": "drift detected - no automatic order",
-                "symbol": symbol,
-                "desired": desired,
-                "actual": actual_before,
-                "delta": delta,
-                "reason": reason,
-                "time": iso_now()
-            }
-            state["last_results"][account_symbol_key(symbol)] = result
-            save_state(state)
-            return result
-
-        # EVENT / EXPLICIT MANUAL RECONCILE: position changes are allowed.
-        log(
-            f"TARGET CHANGE {symbol}: desired={desired:+d} "
-            f"actual={actual_before:+d} delta={delta:+d} | {reason}"
-        )
-
-        record_actual_position(state, symbol, actual_before)
-
-        if delta == 0:
-            stop_result = place_protective_stop(
-                state,
-                symbol,
-                desired
-            )
-            result = {
-                "status": "synchronized",
-                "symbol": symbol,
-                "desired": desired,
-                "actual_before": actual_before,
-                "actual_after": actual_before,
-                "delta": 0,
-                "protective_stop": stop_result,
-                "reason": reason,
-                "time": iso_now()
-            }
-            runtime["last_drift_signature"] = None
-            state["last_results"][account_symbol_key(symbol)] = result
-            save_state(state)
-            return result
-
-        cancel_result = cancel_tracked_stop(state, symbol)
-
-        action = "BUY" if delta > 0 else "SELL"
-        order_result = submit_order(
-            symbol=symbol,
-            action=action,
-            quantity=abs(delta)
-        )
-        stamp_order_time(state, symbol)
-
-        if not order_result["accepted"]:
-            actual_after_rejection, _ = broker_position(symbol)
-            restore_stop = place_protective_stop(
-                state,
-                symbol,
-                actual_after_rejection
-            )
-            result = {
-                "status": "order rejected",
-                "symbol": symbol,
-                "desired": desired,
-                "actual_before": actual_before,
-                "actual_after": actual_after_rejection,
-                "delta": delta,
-                "order": order_result,
-                "cancel_previous_stop": cancel_result,
-                "restored_stop": restore_stop,
-                "reason": reason,
-                "time": iso_now()
-            }
-            runtime["last_error"] = result
-            state["last_results"][account_symbol_key(symbol)] = result
-            save_state(state)
-            return result
-
-        actual_after, _ = wait_for_position(
-            symbol,
-            desired,
-            POSITION_SETTLE_SECONDS
-        )
-        record_actual_position(state, symbol, actual_after)
-
-        stop_target = desired if actual_after == desired else actual_after
-        stop_result = place_protective_stop(
-            state,
-            symbol,
-            stop_target
-        )
-
-        status = (
-            "synchronized"
-            if actual_after == desired
-            else "order accepted; broker not yet synchronized"
-        )
-
-        result = {
-            "status": status,
-            "symbol": symbol,
-            "desired": desired,
-            "actual_before": actual_before,
-            "actual_after": actual_after,
-            "delta": delta,
-            "order": order_result,
-            "cancel_previous_stop": cancel_result,
-            "protective_stop": stop_result,
-            "reason": reason,
-            "time": iso_now()
-        }
-
-        runtime["last_reconcile_at"] = iso_now()
-        runtime["last_drift_signature"] = None
-        runtime["last_error"] = (
-            None if status == "synchronized" else result
-        )
-        state["last_results"][account_symbol_key(symbol)] = result
-        save_state(state)
-
-        log(
-            f"ORDER COMPLETE {symbol}: status={status} "
-            f"broker={actual_after:+d}"
-        )
-        return result
 
 def apply_event(event: dict[str, Any]) -> dict[str, Any]:
     set_current_account(event["account"])
     symbol = event["symbol"]
 
-    with get_symbol_lock(account_symbol_key(symbol)):
+    with trade_transaction():
         state = load_state()
 
         if event["event_id"] in state["processed_events"]:
@@ -1472,6 +1728,13 @@ def apply_event(event: dict[str, Any]) -> dict[str, Any]:
                 "status": "duplicate ignored",
                 "event_id": event["event_id"]
             }
+
+        if (ENABLE_SESSION_FILTER and not market_open() and
+                event["signal"] in {"LONG", "SHORT"}):
+            result = {"status": "session closed before queued entry", "event_id": event["event_id"]}
+            mark_event_processed(state, event["event_id"], result["status"])
+            save_state(state)
+            return result
 
         reset_for_new_session(
             state,
@@ -1615,46 +1878,6 @@ def apply_event(event: dict[str, Any]) -> dict[str, Any]:
 # BACKGROUND WORKERS
 # =========================================================
 
-def event_worker() -> None:
-    while not shutdown_event.is_set():
-        event = event_queue.get()
-
-        try:
-            log(
-                f"EVENT START: {event['event_id']} | "
-                f"{event['strategy']} {event['signal']} "
-                f"{event['symbol']} account={event['account']}"
-            )
-            result = apply_event(event)
-            log(
-                f"EVENT END: {event['event_id']} | "
-                f"{result.get('status')}"
-            )
-
-        except Exception as exc:
-            log(
-                f"EVENT ERROR: {event.get('event_id')} | {exc}"
-            )
-
-            try:
-                state = load_state()
-                symbol = event.get("symbol", "UNKNOWN")
-                state["last_results"][account_symbol_key(symbol)] = {
-                    "status": "worker error",
-                    "message": str(exc),
-                    "event_id": event.get("event_id"),
-                    "time": iso_now()
-                }
-                save_state(state)
-            except Exception as state_exc:
-                log(f"STATE ERROR AFTER WORKER ERROR: {state_exc}")
-
-        finally:
-            with queued_event_ids_lock:
-                queued_event_ids.discard(event.get("event_id", ""))
-            event_queue.task_done()
-
-
 def process_event_direct(event: dict[str, Any]) -> None:
     try:
         log(
@@ -1674,15 +1897,17 @@ def process_event_direct(event: dict[str, Any]) -> None:
         )
 
         try:
-            state = load_state()
-            symbol = event.get("symbol", "UNKNOWN")
-            state["last_results"][account_symbol_key(symbol)] = {
-                "status": "direct worker error",
-                "message": str(exc),
-                "event_id": event.get("event_id"),
-                "time": iso_now()
-            }
-            save_state(state)
+            set_current_account(event["account"])
+            with trade_transaction():
+                state = load_state()
+                symbol = event.get("symbol", "UNKNOWN")
+                state["last_results"][account_symbol_key(symbol)] = {
+                    "status": "direct worker error",
+                    "message": str(exc),
+                    "event_id": event.get("event_id"),
+                    "time": iso_now()
+                }
+                save_state(state)
         except Exception as state_exc:
             log(f"STATE ERROR AFTER EVENT ERROR: {state_exc}")
 
@@ -1699,9 +1924,7 @@ def reconciler_worker() -> None:
 
     while not shutdown_event.is_set():
         try:
-            if AUTO_RECONCILE_ENABLED and (
-                market_open() or TRADING_MODE == "SIM"
-            ):
+            if AUTO_RECONCILE_ENABLED:
                 state = load_state()
                 account_symbols = known_account_symbols(state)
 
@@ -1812,7 +2035,10 @@ def health():
             "market_open": market_open(),
             "auto_reconcile_enabled": AUTO_RECONCILE_ENABLED,
             "broker_stop_enabled": BROKER_STOP_ENABLED,
-            "event_processing": "direct serialized threads",
+            "event_processing": "serialized disk-locked transactions",
+            "automation_only_slots": sorted(AUTOMATION_ONLY_SLOTS),
+            "auto_flatten_unexpected": AUTO_FLATTEN_UNEXPECTED,
+            "pending_order_count": len(load_state()["pending_orders"]),
             "reconciler_alive": (
                 reconciler_thread is not None
                 and reconciler_thread.is_alive()
@@ -1871,6 +2097,7 @@ def state_view():
             },
             "synchronized": synchronized,
             "tracked_stop_order_id": get_stop_id(state, symbol),
+            "pending_order": state["pending_orders"].get(account_symbol_key(symbol)),
             "runtime": state["symbol_runtime"].get(account_symbol_key(symbol), {}),
             "last_result": state["last_results"].get(account_symbol_key(symbol))
         }
@@ -1883,8 +2110,16 @@ def state_view():
     })
 
 
+def authorized_admin() -> bool:
+    # Do not expose unauthenticated order-producing admin routes on public Render.
+    supplied = request.headers.get("X-Webhook-Secret", "")
+    return bool(WEBHOOK_SECRET and supplied == WEBHOOK_SECRET)
+
+
 @app.route("/reconcile/<int:account_num>/<symbol>", methods=["POST"])
 def manual_reconcile(account_num: int, symbol: str):
+    if not authorized_admin():
+        return jsonify({"error": "Manual route requires configured WEBHOOK_SECRET and X-Webhook-Secret header"}), 401
     accounts = ({1: SIM_ACCOUNT} if TRADING_MODE == "SIM" else {1: ACCOUNT_1, 2: ACCOUNT_2, 3: ACCOUNT_3})
     account = accounts.get(account_num, "")
     if not account:
@@ -1914,6 +2149,8 @@ def manual_reconcile(account_num: int, symbol: str):
 
 @app.route("/flatten/<int:account_num>/<symbol>", methods=["POST"])
 def flatten(account_num: int, symbol: str):
+    if not authorized_admin():
+        return jsonify({"error": "Manual route requires configured WEBHOOK_SECRET and X-Webhook-Secret header"}), 401
     accounts = ({1: SIM_ACCOUNT} if TRADING_MODE == "SIM" else {1: ACCOUNT_1, 2: ACCOUNT_2, 3: ACCOUNT_3})
     account = accounts.get(account_num, "")
     if not account:
@@ -1925,7 +2162,7 @@ def flatten(account_num: int, symbol: str):
     if not resolved:
         return jsonify({"error": "Invalid symbol"}), 400
 
-    with get_symbol_lock(account_symbol_key(resolved)):
+    with trade_transaction():
         try:
             state = load_state()
             today = now_local().date().isoformat()
@@ -2026,3 +2263,4 @@ def webhook():
 if __name__ == "__main__":
     ensure_background_workers()
     app.run(host="0.0.0.0", port=10000)
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "10000")), threaded=True)
